@@ -166,7 +166,10 @@ async function main() {
   const scannedAt = new Date().toISOString();
   let slugsWithVulns = 0;
   for (const slug of slugs) {
-    const comps = perSlugComponents.get(slug) ?? [];
+    // An unreadable SBOM gets no report: one with zero components would show up
+    // on the site as "no known vulnerabilities".
+    const comps = perSlugComponents.get(slug);
+    if (!comps) continue;
     const affected = comps
       .map((c) => ({
         name: c.name,
@@ -184,7 +187,7 @@ async function main() {
     );
   }
 
-  console.log(`\n완료: ${slugs.length}건 스캔, ${slugsWithVulns}건에서 취약점 발견.`);
+  console.log(`\n완료: ${perSlugComponents.size}건 스캔, ${slugsWithVulns}건에서 취약점 발견.`);
   console.log(`출력 위치: ${OUT_DIR}`);
 }
 

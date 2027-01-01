@@ -9,7 +9,7 @@
 // Usage: npm run sbom            (all projects)
 //        npm run sbom -- openmrs pydicom   (only these slugs)
 
-import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
+import { readFile, writeFile, mkdir, rename, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
@@ -73,7 +73,9 @@ function run(cmd, args, { cwd, timeoutMs } = {}) {
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
       windowsHide: true,
     });
+    let stdout = "";
     let stderr = "";
+    child.stdout?.on("data", (d) => (stdout += d));
     child.stderr?.on("data", (d) => (stderr += d));
 
     const timer = setTimeout(() => {
@@ -87,7 +89,7 @@ function run(cmd, args, { cwd, timeoutMs } = {}) {
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (code === 0) resolve({ ok: true });
+      if (code === 0) resolve({ ok: true, stdout });
       else resolve({ ok: false, reason: stderr.trim().slice(-400) || `exit ${code}` });
     });
   });
@@ -137,6 +139,11 @@ async function processProject(project, index, total) {
   const { slug, owner, repo } = project;
   const tag = `[${index + 1}/${total}] ${slug} (${owner}/${repo})`;
   const cloneDir = path.join(WORK_DIR, slug);
+  // syft creates its output file before scanning, so a failed or timed-out scan
+  // leaves an empty file. Scan into WORK_DIR and move the pair to OUT_DIR only
+  // when both succeeded; otherwise the previous SBOM stays in place.
+  const cdxTmp = path.join(WORK_DIR, `${slug}.cdx.json`);
+  const spdxTmp = path.join(WORK_DIR, `${slug}.spdx.json`);
 
   try {
     console.log(`${tag} — cloning...`);
@@ -159,18 +166,34 @@ async function processProject(project, index, total) {
       return { slug, ok: false, stage: "clone", reason: clone.reason };
     }
 
+    const head = await run("git", ["-C", cloneDir, "rev-parse", "HEAD"], {
+      timeoutMs: CLONE_TIMEOUT_MS,
+    });
+    if (!head.ok) {
+      console.warn(`${tag} — 커밋 확인 실패: ${head.reason}`);
+      return { slug, ok: false, stage: "clone", reason: head.reason };
+    }
+    // Without a name, syft records cloneDir (an absolute path on this PC) in
+    // the SBOM, which the site serves publicly.
+    const source = [
+      "--source-name",
+      `${owner}/${repo}`,
+      "--source-version",
+      head.stdout.trim(),
+    ];
+
     console.log(`${tag} — scanning with syft...`);
     const cdxPath = path.join(OUT_DIR, `${slug}.cdx.json`);
     const spdxPath = path.join(OUT_DIR, `${slug}.spdx.json`);
 
     const cdx = await run(
       SYFT,
-      ["scan", `dir:${cloneDir}`, "-o", `cyclonedx-json=${cdxPath}`, "-q"],
+      ["scan", `dir:${cloneDir}`, ...source, "-o", `cyclonedx-json=${cdxTmp}`, "-q"],
       { timeoutMs: SCAN_TIMEOUT_MS }
     );
     const spdx = await run(
       SYFT,
-      ["scan", `dir:${cloneDir}`, "-o", `spdx-json=${spdxPath}`, "-q"],
+      ["scan", `dir:${cloneDir}`, ...source, "-o", `spdx-json=${spdxTmp}`, "-q"],
       { timeoutMs: SCAN_TIMEOUT_MS }
     );
 
@@ -182,6 +205,8 @@ async function processProject(project, index, total) {
       );
       return { slug, ok: false, stage: "scan", reason: cdx.reason || spdx.reason };
     }
+    await rename(cdxTmp, cdxPath);
+    await rename(spdxTmp, spdxPath);
 
     let devTagged = 0;
     try {
@@ -197,6 +222,8 @@ async function processProject(project, index, total) {
     return { slug, ok: false, stage: "exception", reason: err.message };
   } finally {
     await safeRm(cloneDir, tag);
+    await safeRm(cdxTmp, tag);
+    await safeRm(spdxTmp, tag);
   }
 }
 
